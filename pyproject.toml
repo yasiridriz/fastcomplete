@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fastcomplete"
+version = "0.1.0"
+description = "Responsive Bash autocomplete for argparse/argcomplete Python CLIs"
+requires-python = ">=3.9"
+dependencies = ["argcomplete>=3.0"]
+
+[project.scripts]
+fastcomplete-shim = "fastcomplete.shim:main"
+activate-global-python-fastcomplete = "fastcomplete.scripts.activate_global:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+fastcomplete = ["bash_completion.d/*"]

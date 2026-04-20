@@ -1,0 +1,182 @@
+#compdef -default-
+
+# fastcomplete global completion loader for zsh and bash.
+# Layered on top of argcomplete's global activator: adds a fast path that
+# answers completions from a cached JSON spec without importing the CLI,
+# and falls back to argcomplete's normal protocol when the fast path can't
+# answer (stale cache, dynamic completer, CLI not fastcomplete-enabled).
+
+# ---- helpers (mirrored from argcomplete) ----
+
+__python_fastcomplete_expand_tilde_by_ref () {
+    if [ -n "${ZSH_VERSION-}" ]; then
+        if [ "${(P)1[1]}" = "~" ]; then
+            eval $1="${(P)1/#\~/$HOME}";
+        fi
+    else
+        if [ "${!1:0:1}" = "~" ]; then
+            if [ "${!1}" != "${!1//\/}" ]; then
+                eval $1="${!1/%\/*}"/'${!1#*/}';
+            else
+                eval $1="${!1}";
+            fi;
+        fi
+    fi
+}
+
+__python_fastcomplete_which() {
+    if [[ -n "${ZSH_VERSION-}" ]]; then
+        whence -p "$@"
+    else
+        type -P "$@"
+    fi
+}
+
+__python_fastcomplete_scan_head_magic() {
+    # Returns 0 if file's first 1KB contains the PYTHON_ARGCOMPLETE_OK marker.
+    head -c 1024 "$1" 2>/dev/null | grep -q 'PYTHON_ARGCOMPLETE_OK'
+}
+
+# ---- fast-path cache paths ----
+
+__python_fastcomplete_cache_dir() {
+    local base="${XDG_CACHE_HOME:-$HOME/.cache}"
+    printf "%s/fastcomplete" "$base"
+}
+
+# ---- fast path ----
+# Returns 0 and sets COMPREPLY (or equivalent) if the shim answered.
+# Returns 1 to signal "fall back to argcomplete".
+__python_fastcomplete_try_fast() {
+    local executable="$1"
+    local cli_name
+    cli_name="$(basename "$executable")"
+    local cache_dir
+    cache_dir="$(__python_fastcomplete_cache_dir)"
+    local spec="$cache_dir/$cli_name.json"
+    local stamp="$cache_dir/$cli_name.stamp"
+
+    # Resolve symlinks so mtime tracks the real script
+    local real="$executable"
+    [[ -L "$real" ]] && real=$(readlink "$real")
+
+    local cur_mtime
+    cur_mtime=$(stat -f %m "$real" 2>/dev/null || stat -c %Y "$real" 2>/dev/null)
+    [[ -z "$cur_mtime" ]] && return 1
+
+    local cached_mtime=""
+    [[ -f "$stamp" ]] && cached_mtime=$(<"$stamp")
+
+    # No cache yet, or stale: kick off a background rebuild and let argcomplete
+    # answer this one keystroke. Probe with _FASTCOMPLETE_DUMP — a CLI that
+    # doesn't use fastcomplete will ignore the env var and behave normally;
+    # the rebuild will produce invalid JSON, which we detect next time.
+    if [[ ! -f "$spec" || "$cur_mtime" != "$cached_mtime" ]]; then
+        mkdir -p "$cache_dir" 2>/dev/null
+        ( _FASTCOMPLETE_DUMP=1 _FASTCOMPLETE_DUMP_OUT="$spec.tmp" "$executable" \
+            && mv "$spec.tmp" "$spec" \
+            && printf "%s" "$cur_mtime" > "$stamp" ) 2>/dev/null &
+        return 1
+    fi
+
+    local shim
+    shim=$(__python_fastcomplete_which fastcomplete-shim)
+    [[ -z "$shim" ]] && return 1
+
+    local out
+    out=$("$shim" "$spec" "$COMP_LINE" "$COMP_POINT" 2>/dev/null)
+    local rc=$?
+    [[ $rc -ne 0 ]] && return 1
+
+    if [[ -n "${ZSH_VERSION-}" ]]; then
+        local completions=( ${(f)out} )
+        _describe "$cli_name" completions
+    else
+        local IFS=$'\n'
+        COMPREPLY=( $out )
+    fi
+    return 0
+}
+
+# ---- argcomplete slow path (copied and trimmed) ----
+
+__python_fastcomplete_run_inner() {
+    "$@" 8>&1 9>&2 1>/dev/null 2>&1 </dev/null
+}
+
+__python_fastcomplete_slow_path() {
+    local executable="$1"; shift
+    local IFS=$'\013'
+    if [[ -n "${ZSH_VERSION-}" ]]; then
+        local completions
+        completions=($(IFS="$IFS" \
+            COMP_LINE="$BUFFER" \
+            COMP_POINT="$CURSOR" \
+            _ARGCOMPLETE=1 \
+            _ARGCOMPLETE_SHELL="zsh" \
+            _ARGCOMPLETE_SUPPRESS_SPACE=1 \
+            __python_fastcomplete_run_inner "$executable"))
+        _describe "$executable" completions
+    else
+        COMPREPLY=($(IFS="$IFS" \
+            COMP_LINE="$COMP_LINE" \
+            COMP_POINT="$COMP_POINT" \
+            COMP_TYPE="$COMP_TYPE" \
+            _ARGCOMPLETE_COMP_WORDBREAKS="$COMP_WORDBREAKS" \
+            _ARGCOMPLETE=1 \
+            _ARGCOMPLETE_SHELL="bash" \
+            _ARGCOMPLETE_SUPPRESS_SPACE=1 \
+            __python_fastcomplete_run_inner "$executable"))
+        [[ $? != 0 ]] && unset COMPREPLY
+    fi
+}
+
+# ---- dispatcher ----
+
+_python_fastcomplete_global() {
+    local executable=""
+    if [[ -z "${ZSH_VERSION-}" ]]; then
+        executable=$1
+        __python_fastcomplete_expand_tilde_by_ref executable
+    else
+        executable="${words[1]}"
+        __python_fastcomplete_expand_tilde_by_ref executable
+    fi
+
+    local resolved
+    resolved=$(__python_fastcomplete_which "$executable" 2>/dev/null)
+    [[ -z "$resolved" ]] && {
+        if [[ -z "${ZSH_VERSION-}" ]]; then
+            type -t _completion_loader | grep -q 'function' && _completion_loader "$@"
+        else
+            _default
+        fi
+        return
+    }
+
+    # Only proceed if this is an argcomplete-enabled script
+    if ! __python_fastcomplete_scan_head_magic "$resolved" 2>/dev/null; then
+        if [[ -z "${ZSH_VERSION-}" ]]; then
+            type -t _completion_loader | grep -q 'function' && _completion_loader "$@"
+        else
+            _default
+        fi
+        return
+    fi
+
+    # Fast path first; fall back to argcomplete if it can't answer
+    if __python_fastcomplete_try_fast "$resolved"; then
+        return
+    fi
+    __python_fastcomplete_slow_path "$resolved"
+}
+
+if [[ -z "${ZSH_VERSION-}" ]]; then
+    complete -o default -o bashdefault -D -F _python_fastcomplete_global
+else
+    autoload -Uz is-at-least
+    if [[ $service == -default- ]]; then
+        _python_fastcomplete_global
+    fi
+    compdef _python_fastcomplete_global -default-
+fi
